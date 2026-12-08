@@ -279,7 +279,8 @@ answered, its console output is printed on stderr). Its output is all that
 reaches stdout: the console is not shown, and stdin goes to the command.
 When stdin and stdout are both terminals the command gets a pty (Ctrl-]
 quits, exit 130); otherwise it gets pipes, with its stdout and stderr on this
-process's stdout and stderr. It needs vsock and cannot be combined with
+process's stdout and stderr (closing one, as "| head" does, sends the
+command SIGPIPE: 141). It needs vsock and cannot be combined with
 --input. It starts in the user's home, or in --cwd GUESTDIR (an absolute
 guest path; one that cannot be entered is a failed start, 125), e.g.
 --mount .:/work --cwd /work --run "make test".
@@ -814,7 +815,9 @@ async function runProgram(cmd: string): Promise<void> {
 				stdin.write(new Uint8Array(d)).then(() => process.stdin.resume(), () => {});
 			});
 			process.stdin.on("end", () => void stdin.close().catch(() => {}));
-			const outs = [copyTo(p.stdout, process.stdout), copyTo(p.stderr, process.stderr)];
+			// A closed stdout or stderr (`| head`) is SIGPIPE for the command, as in a pipeline: it ends with 141.
+			const broken = () => p.kill("SIGPIPE");
+			const outs = [copyTo(p.stdout, process.stdout, broken), copyTo(p.stderr, process.stderr, broken)];
 			end = await p.ended;
 			await Promise.all(outs);
 		}
@@ -834,14 +837,34 @@ async function runProgram(cmd: string): Promise<void> {
 	if (!kernelExited) return powerOff(125, "--run: the connection to the command was lost");
 }
 
-/** Copy a guest stream to stdout or stderr, with back-pressure; an error ends it quietly (`ended` reports it). */
-async function copyTo(rs: ReadableStream<Uint8Array>, out: NodeJS.WriteStream): Promise<void> {
+/**
+ * Copy a guest stream to stdout or stderr, with back-pressure; an error ends it
+ * quietly (`ended` reports it). Once `out` fails (EPIPE: its reader went away),
+ * the rest is discarded and `broken` is called.
+ */
+async function copyTo(rs: ReadableStream<Uint8Array>, out: NodeJS.WriteStream, broken?: () => void): Promise<void> {
 	const r = rs.getReader();
+	let failed = false;
+	out.on("error", () => (failed = true)); // stays: a later write to the closed stream must not throw either
 	try {
-		for (let c = await r.read(); !c.done; c = await r.read())
-			if (!out.write(c.value)) await new Promise((resolve) => out.once("drain", resolve));
+		for (let c = await r.read(); !c.done && !failed; c = await r.read()) {
+			if (out.write(c.value)) continue;
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					out.off("drain", done);
+					out.off("error", done);
+					resolve();
+				};
+				out.on("drain", done);
+				out.on("error", done);
+			});
+		}
 	} catch {
 		// the stream errors with the PtyError that `ended` rejects with
+	}
+	if (failed) {
+		broken?.();
+		await r.cancel().catch(() => {}); // discards the rest, so that `ended` still settles
 	}
 }
 

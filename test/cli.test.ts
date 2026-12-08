@@ -24,12 +24,15 @@ const noAlpine = noKernel || (!existsSync(path.join(root, "vendor/build/distro/a
 
 interface Run { code: number | null; stdout: string; stderr: string }
 
-/** The CLI with `args` (the base shell, no network, unless args say otherwise), `input` on stdin. */
-function run(args: string[], input = "", distro = "none"): Promise<Run> {
+/** The CLI with `args` (the base shell, no network, unless args say otherwise), `input` on stdin; `head`: close stdout after its first output, as `| head -1`. */
+function run(args: string[], input = "", distro = "none", head = false): Promise<Run> {
 	return new Promise((resolve, reject) => {
 		const p = spawn(process.execPath, [cli, "--kernel", kernel, "--distro", distro, "--no-net", "--mem", "512", "--timeout", "150", ...args]);
 		let stdout = "", stderr = "";
-		p.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+		p.stdout.setEncoding("utf8").on("data", (d: string) => {
+			stdout += d;
+			if (head) p.stdout.destroy();
+		});
 		p.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
 		p.on("error", reject);
 		p.on("close", (code) => resolve({ code, stdout, stderr }));
@@ -58,6 +61,13 @@ describe("cli --run", { skip: noKernel, concurrency: 1 }, () => {
 		const missing = await run(["--run", "no-such-command-here"]);
 		assert.equal(missing.code, 127, missing.stderr);
 		assert.match(missing.stderr, /no-such-command-here: not found/);
+	});
+
+	test("a closed stdout (`| head -1`) is SIGPIPE for the command: 141", async () => {
+		const r = await run(["--run", "yes"], "", "none", true);
+		assert.equal(r.code, 141, r.stderr);
+		assert.match(r.stdout, /^y\n/);
+		assert.doesNotMatch(r.stderr, /EPIPE/);
 	});
 
 	test("a command that cannot start (an unknown user) gives 125", async () => {
