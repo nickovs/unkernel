@@ -28,7 +28,6 @@
 import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
-import { autoHide } from "./autohide.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
 import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
@@ -42,6 +41,7 @@ import { openCommand } from "./open.ts";
 import { store } from "./prefs.ts";
 import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
 import { isRunning, isStopped, ui$ } from "./store.ts";
+import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
 import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
@@ -53,8 +53,9 @@ import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
+import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
-	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createAudioIn, createAudioOut, createCamera, createKernel, dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
+	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
 	type BlockDevice, type DataDiskBackend, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
 	type CameraColour, type GlStats, type VirglTotals,
 } from "./sdk.ts";
@@ -683,15 +684,13 @@ export function start(): void {
 	void guestReady.then(showBase, () => {});
 	KW.preview = { open: openPreview, close: closePreview, url: previewUrl };
 	// Paste, the key bar, the touch controls and the shortcuts act on the current window.
-	// The console minimizes itself once the system runs if nobody used it (autohide.ts); these count as use.
-	autoHide.init();
 	KW.term = {
-		focus: () => { autoHide.used(); terminals.focus(); },
-		paste: (t) => { autoHide.used(); terminals.sendCurrent(pasteText(terminals.currentTerm(), t)); }, // the key bar's Paste
-		send: (d) => { autoHide.used(); terminals.sendCurrent(d); },
+		focus: () => terminals.focus(),
+		paste: (t) => terminals.sendCurrent(pasteText(terminals.currentTerm(), t)), // the key bar's Paste
+		send: (d) => terminals.sendCurrent(d),
 		appCursor: () => !!terminals.currentTerm().bridge?.cursorKeysApp(),
 		setFontSize: (px) => { setTermFont(termEl, px); terminals.setFont(px); },
-		notice: (m) => { autoHide.needed(); write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`); }, // the console's (shown again if it hid itself)
+		notice: (m) => write(`\r\n\x1b[1;31m${m.replace(/\n/g, "\r\n")}\x1b[0m\r\n`), // the console's
 	};
 	KW.screenText = () => termText(term);
 
@@ -790,7 +789,6 @@ export function start(): void {
 		ui.stage("userspace", "done", why);
 		ui.setState("running");
 		ui.bootDone(); // the boot indicator fades out as what is below is written, in this same task
-		if (!resumed) autoHide.arm(); // a resumed session's windows stay as they were
 		if (phase === "boot" && !cfg.verbose) {
 			phase = "user";
 			setLive(null); // "Starting Linux", replaced by its result
@@ -818,7 +816,6 @@ export function start(): void {
 	/** Text the terminal shows once user space runs (kept for the redraw until then). */
 	function show(t: string) {
 		screenTail.push(t);
-		autoHide.output();
 		if (phase === "user") write(t);
 		else if (!cfg.verbose && (replay += t).length > 65536) replay = replay.slice(-49152);
 	}
@@ -837,7 +834,6 @@ export function start(): void {
 			const reason = plain(rs[1]!);
 			ui.hostLog(`[host] the base started its base shell: ${reason}`);
 			ui.baseShell(reason);
-			autoHide.needed();
 		}
 		const m = safeSeen ? null : /kw-overlay: SAFE MODE: ([^\r\n]*)\r?\n/.exec(userTail);
 		if (!m) return;
@@ -845,7 +841,6 @@ export function start(): void {
 		const reason = plain(m[1]!);
 		ui.hostLog(`[host] the guest booted in safe mode: ${reason}`);
 		ui.safeMode(reason);
-		autoHide.needed();
 	}
 	/** A whole line during the boot phase, above the transient line. */
 	const bootLine = (s: string) => { if (quietResume) held += s; else write(live ? `\r\x1b[K${s}${live}` : s); };
@@ -1928,11 +1923,12 @@ export function start(): void {
 			consoleSize: { cols: term.cols, rows: term.rows },
 			onOutput: consoleWrite, log, onProgress,
 			display: cfg.display ? display.size : false, onDisplay: display.onDisplay, onInput: display.onInput,
-			sound: cfg.sound ? createAudioOut({ log }) : false, // Web Audio (js/web/audio.ts), ?sound=0
-			soundIn: cfg.mic ? createAudioIn({ log }) : false, // the microphone (js/web/audio-in.ts), asked for at the first recording; ?mic=0
+			// The sink and sources are media.ts's, which the Sound and media applet follows.
+			sound: cfg.sound ? soundOut(log) : false, // Web Audio (js/web/audio.ts), ?sound=0
+			soundIn: cfg.mic ? micIn(log) : false, // the microphone (js/web/audio-in.ts), asked for at the first recording; ?mic=0
 			// the camera (js/web/camera.ts), asked for when a program streams; ?cam=0. Its colour space is kept (`kw.camera-colour`)
 			// so H.264 black frames match the camera's from the first stream of a load on (the stream's VUI stays the same)
-			camera: cam ? createCamera({ log, colorSpace: cameraColour(), onColorSpace: (c) => store("camera-colour", JSON.stringify(c)) }) : false,
+			camera: cam ? cameraIn({ log, colorSpace: cameraColour(), onColorSpace: (c) => store("camera-colour", JSON.stringify(c)) }) : false,
 			vsock: true, // the terminals (wterms.ts: kwtty sessions)
 			onTailscale: onTailscaleEvent, // the node's state (saved), login link and status (tailscale.ts)
 			// /dev/ttyACM0..3, for Web Serial ports attached later (serial.ts); nothing until a program opens one.
@@ -2053,6 +2049,8 @@ export function start(): void {
 		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
+		// The desktop's machine (desktop.has(), machine$): it follows vm.exited, and the next boot's replaces it.
+		desktop.setMachine(vm);
 		// The Tailscale node's status (Settings, Network) and its Environment row, from its events.
 		attachTailscale(vm, cfg);
 		if (cfg.tailscaleParam) {

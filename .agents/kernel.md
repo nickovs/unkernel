@@ -15,7 +15,7 @@ break. Longer topics are in `.agents/kernel/`:
 ## Tree and patch workflow
 
 `vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per
+base `5c986616994` (Linux v7.3.8 from kernel.org) plus one commit per
 patch in `kernel/patches/linux/`, applied in the order of its `series`
 file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
 branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
@@ -28,25 +28,31 @@ branch `wasm-7.0`); nothing is fetched from that fork. The first two
 patches (the arch panic hook, modpost on Wasm) are his as they were, and
 the arch patch, which keeps about a quarter of its lines from his port,
 names him in a `Co-developed-by` trailer (keep it when rewording that
-patch). The virtio-gpu damage-clip backports keep their upstream author;
-every other patch is Pooya Parsa's (set `user.name` and `user.email` in
-the kernel tree, so new commits are too).
+patch). The virtio-gpu damage-clip backports keep their upstream author,
+the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
+is minchenlee's, a patch from another contributor keeps its author too
+(its `From:` line), and every other patch
+is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
+so new commits are too).
 
 ```sh
 cd vendor/src/linux-wasm-kernel
 git commit -a          # a new patch, or `git commit --fixup X` and then
-                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 7595a62d45e
+                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 5c986616994
 cd ../../..
 kernel/build.sh kernel
 kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
 ```
 
 - One patch per piece, in this order: generic changes (Joel's two, stock
-  LLVM, the mm changes (`VMALLOC_FLAT`, percpu-km with it, the
-  `folio_ref_add()` skip, `drop_caches()` for callers in the kernel), 9p
-  `metatimeout`, the kthread park points, the random vmfork reseed, the
-  sched, kthread, workqueue and csd hooks for tasks that stay on their
-  CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
+  with it, percpu-km with it, BPF arena
+  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
+  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  device filters only), 9p `metatimeout`, the kthread park
+  points, the cgroup freezer's trap left for a park cycle, the random
+  vmfork reseed, the sched, cpuset fork, kthread,
+  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
@@ -70,7 +76,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
   1 when DIR is not the export.
 - To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
+  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 5c986616994 && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
   built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
@@ -228,9 +234,12 @@ a patch re-export.
   returns a promise. Every other import must return synchronously; in
   particular `wasm_driver_block_submit` is called by blk-mq in atomic
   context, and the console's zero-timeout `poll_oneoff` must not suspend.
-- `Kernel.stop()` and every exit make the suspending imports return a
-  never-settling promise (a fresh one each time, so a dropped instance can
-  be collected), and the kernel parks at its next suspension point.
+- `Kernel.stop()` and every exit unwind the kernel's stacks: each parked
+  task's suspended import, and the next suspending import the running one
+  reaches, throws `STACK_DROPPED` (js/core/wasi.ts), which runs no kernel
+  code. A stack parked on a never-settling promise instead is a
+  garbage-collection root in V8, which kept the stopped kernel and its
+  memory alive.
 - Keep task switching behind `wasm_switch_to`/`ret_from_fork`, so that wasm
   stack switching can replace JSPI later (status.md).
 
@@ -406,6 +415,15 @@ MTE, PAC, BTI, GCS or POE.
   1 << 48), so large reservations such as .NET's 256 GiB GC regions range
   and Ladybird's 4 TiB GC cage fit. kwemu has no top-byte-ignore, so tagged pointers fault (SIGSEGV),
   and there is no tagged address ABI (`PR_SET_TAGGED_ADDR_CTRL`).
+  Randomisation is Linux's default (`randomize_va_space` 2); the base's
+  `/init` turns it off unless `kw.aslr=1` (kernel/guest.md). Without it
+  `arch_setup_new_exec()` (process.c) lowers the top-down `mmap_base`
+  until it is an odd multiple of 32 MiB below the stack top (160 MiB for
+  a stack limit under 127 MiB, against Linux's 128 MiB), half the span
+  of kwemu's direct-mapped data TLB (kwemu.md, Memory fast path), so the
+  top 32 MiB of the stack and of the mmap area never share an entry; its
+  `KW_DTLB_SPAN` must follow kwemu's `dtlb_n`. With randomisation, and in
+  the bottom-up layout (an unlimited stack limit), Linux's choice stands.
 - New code: user space makes it visible with DC CVAU and IC IVAU (CTR_EL0
   has IDC = DIC = 0); there is no cache-flush syscall. IC IVAU on one CPU
   is seen by every CPU (smp.md, MM).
@@ -458,7 +476,7 @@ the quick loop and never builds SMP.
   `base.cpio` (uncompressed: `--no-gzip` in `bundle_base`), its command
   line and the data disk template in custom sections (`unkernel.initrd`,
   `unkernel.cmdline`, `unkernel.datadisk`), and `unkernel.kernel.smp.kwpatch`, a patch from the
-  UP kernel to the SMP one (`tools/kwdiff.mjs`, 1.3 MiB) that the runtime
+  UP kernel to the SMP one (`tools/kwdiff.mjs`, 2.0 MiB) that the runtime
   applies when asked for more than one CPU (js.md, CPU threads). There is
   no wasm64 bundle. bundle.mjs refuses two kernels that are not the UP and
   SMP builds of one tree: their banners must differ only in `SMP`, kwemu's
@@ -481,7 +499,7 @@ the quick loop and never builds SMP.
   `kernel/tools/fake-llvm`, the zig version and the JIT and stats options)
   and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
   am` reproduces), unless the environment sets them. The banner reads
-  `Linux version 7.3.4+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
+  `Linux version 7.3.8+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
   [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different
   clang or wasm-ld changes it through the compiler line. Libraries given as

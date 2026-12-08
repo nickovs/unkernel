@@ -7,7 +7,8 @@
 // with --run, the program's status (128 + N for signal N), 125 if it could
 // not be started.
 
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { availableParallelism } from "node:os";
@@ -44,10 +45,10 @@ const {
 // the URLs stay relative to dist/cli.mjs; in a source checkout js/ has a
 // symlink to vendor/build/bundle/unkernel.wasm), and the package root.
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
-const fetchDistro = distroFetcher(new URL("..", import.meta.url));
+const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
-       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME]
+       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
@@ -75,16 +76,23 @@ image is an erofs or ext4 file system labelled kwroot, attached read-only as
 source checkout, vendor/build/distro/NAME.erofs (or NAME.ext4 when there is no
 .erofs or the kernel has no erofs; kernel/build.sh distro NAME builds them);
 in an installed package it is downloaded on first use from the GitHub release
-of the package's version (checked against its distros.json) and kept in
-~/.cache/unkernel ($XDG_CACHE_HOME/unkernel; UNKERNEL_CACHE_DIR overrides it,
-UNKERNEL_RELEASE_URL the release). With --initrd, --append or --disk there is
-no default distro (add --distro to have one), and --restore uses the image the
-snapshot names.
+of the package's version (checked against its distros.json), kept in
+~/.cache/unkernel ($XDG_CACHE_HOME/unkernel; a directory under the temporary
+directory when that cannot be written; UNKERNEL_CACHE_DIR overrides it) and
+used from there without the network (UNKERNEL_RELEASE_URL replaces the
+release; its distros.json is read on each run). With --initrd, --append or
+--disk there is no default distro (add --distro to have one), and --restore
+uses the image the snapshot names.
 
 The distro images' console and the SDK's sessions run as the user "user" (uid
 1000, home /home/user), who has sudo without a password; --user NAME makes the
 console NAME's (root: --user root), appending kw.user=NAME to the command line.
 The base shell is root's.
+
+Guest address-space layout randomisation (ASLR) is off: the bundled initramfs
+sets kernel.randomize_va_space to 0, so a program gets the same addresses in
+every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
+command line.
 
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
@@ -286,7 +294,8 @@ guest path; one that cannot be entered is a failed start, 125), e.g.
 --mount .:/work --cwd /work --run "make test".
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
-it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
+it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
+when FILE cannot be written, the machine runs on and FILE stays as it was),
 and --restore FILE resumes one instead of booting, with the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
@@ -714,7 +723,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), cpus: smpCpus,
+		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus,
 		onOutput: runCmd ? (bytes: Uint8Array) => {
 			consoleTail = Buffer.concat([consoleTail, bytes]);
 			if (consoleTail.length > CONSOLE_TAIL_BYTES) consoleTail = consoleTail.subarray(-CONSOLE_TAIL_BYTES);
@@ -884,7 +893,11 @@ async function powerOff(status: number, reason: string): Promise<void> {
 }
 
 // {save=FILE}, {suspend=FILE}: snapshot the running machine into FILE
-// (encodeSnapshot), and with stop, stop it. The exit waits for the file.
+// (encodeSnapshot), and with stop, stop it. The file is written next to FILE
+// and renamed over it once complete, so a failed write leaves FILE as it was.
+// {suspend} commits (snapshot({ commit })): the kernel stops only once the
+// file is in place, and runs on when it cannot be written. The exit waits
+// for the file.
 let snapshotWrite: Promise<void> | null = null;
 function saveSnapshot(file: string, stop: boolean): Promise<void> {
 	const p = (snapshotWrite ?? Promise.resolve()).then(() => writeSnapshot(file, stop));
@@ -893,14 +906,27 @@ function saveSnapshot(file: string, stop: boolean): Promise<void> {
 }
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
-	try {
-		const snap = await vm.snapshot({ stop });
+	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
 		const bytes = encodeSnapshot(snap);
-		writeFileSync(file, bytes);
+		const tmp = `${file}.${process.pid}.tmp`;
+		try {
+			await writeFile(tmp, bytes, { flush: true, signal });
+			// Given up meanwhile (the commit timed out): the kernel runs on, so FILE must not change.
+			signal?.throwIfAborted();
+			renameSync(tmp, file);
+		} catch (e) {
+			rmSync(tmp, { force: true });
+			throw e;
+		}
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+	};
+	try {
+		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
+		else await persist(await vm.snapshot());
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
@@ -1044,7 +1070,7 @@ if (timeout > 0) {
 }
 vm.exited.then(async (res) => {
 	kernelExited = true;
-	await snapshotWrite; // {suspend=FILE} stops the kernel before its file is written
+	await snapshotWrite; // a {save=FILE} may still be writing
 	// --run: the power off (or the stop after it) ends with the command's status; a panic or trap keeps its code.
 	finish(runStatus !== undefined && (res.code === 0 || res.code === runStatus)
 		? { ...res, code: runStatus, reason: `${res.reason}; ${runReason}` } : res);

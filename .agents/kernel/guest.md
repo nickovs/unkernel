@@ -40,6 +40,31 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
   with the prompt `base DIR #`, `kwtty serve`, the layer's rc and net),
   with `/data` mounted when there is one; `kw-overlay status NAME` works
   there. Most of `test/api.test.ts` runs on it.
+- Address-space layout randomisation is off: `/init` writes 0 to
+  `kernel.randomize_va_space` before anything else runs, unless
+  `kw.aslr=1` is on the command line (2, Linux's default; the SDK's
+  `aslr` option, the CLI's `--aslr`); another value is ignored with a
+  `kw-aslr:` message. The kernel itself keeps Linux's default, so a boot
+  without this `/init` (`rdinit=/usr/bin/kwtest`, a root of your own) has
+  it on. Why: kwemu finds decoded and compiled code again by address, so
+  a process whose program and libraries map where an earlier one's did
+  reuses its code; and kwemu's direct-mapped data TLB makes a program's
+  speed depend on its layout, which ASLR drew anew every run. Off against
+  on (2026-12-03, one CPU, V8, `test/work-bench.mjs`, 8 paired boots,
+  later runs): main-thread cycles -9% over the 16 rows (sh-procs -37%,
+  cc-build -17%, perl-start -16%, the Perl kernels -2 to -13%; Node, Bun
+  and Claude Code within 2%), the host's other threads (wasm compiles)
+  -24% with them, and the Perl kernels' spread across boots from up to
+  10% to 2-4%. With it off, the kernel starts the mmap area 160 MiB
+  below the stack top rather than Linux's 128 MiB (kernel.md, arm64 user
+  ABI), so a process's top stack pages and its first mappings (ld.so's
+  data and RELRO pages, the static TLS block) do not share a data-TLB
+  entry. At 128 MiB they did, in every process (2026-12-05, stats
+  bundles, hand-backs of that pair per run): bun-work 0.77 M, `git log
+  -p` 3.0 M, Chromium `--dump-dom` 6.5-7.0 M, pandas csv 0.3 M; at 160
+  MiB none. A fixed layout still aliases other pairs per program: node's
+  V8 reservations 0.1-0.24 M per node-work run, against 0.01-0.1 M of
+  other pairs at 128 MiB.
 
 ## The kw layer (`guest/base/rootfs/`)
 
@@ -170,7 +195,9 @@ with one floor: an image from before kwbox does not boot on a base with it
   `/run/kw-net.msg` instead of the console, it prints it and exits 1).
   `kwtty serve` starts after `net wait`, so programs the host starts find
   the network; a command typed at the console the moment the prompt shows
-  may not (`/usr/lib/kw/net wait` first).
+  may not (`/usr/lib/kw/net wait` first). It listens once every CPU is
+  online and active (an SMP kernel brings them up after boot;
+  kernel/smp.md), so they find every CPU too.
 - `/usr/lib/kw/shutdown`: with `/data` mounted, stop every process, then
   `/usr/lib/kw/data-stop` (data-disk.md); then sync. When
   `/run/kw-shutdown` names the action (Alpine's `poweroff`, `reboot` and
@@ -202,7 +229,9 @@ with one floor: an image from before kwbox does not boot on a base with it
   no display at all, such as one not started from a shell, gets wland's
   session first, where `/dev/kwshm` is; with a render node but no
   `libEGL.so.1` it says to install `libegl1 libegl-mesa0`, without which
-  Chromium renders in software; web.md, Wayland desktop). Programs the host starts without
+  Chromium renders in software; with a render node and libva's DRM
+  backend, `--hardware-video-device-path` names the node for VA-API
+  decode; web.md, Wayland desktop). Programs the host starts without
   a shell (`vm.exec()`, `vm.spawn()`) get no session: `/etc/environment`
   is static and kwtty sets none, `/etc/profile.d/kw-term.sh
   (busybox init's console is vt102, without colours: TERM becomes
@@ -446,11 +475,13 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   keeps it), else a tmpfs on `/var/lib/docker`. The runtime is
   `/usr/local/libexec/kw-docker-runtime`: crun after two edits of the
   bundle's config.json, one rule allowing every device (the device
-  cgroup is a BPF program, there is no bpf(2), and crun goes on without
-  it when no rule denies; runc adds rules of its own and fails) and no
-  empty `blockIO` (crun then wants the io controller; cgroup2 has only
-  pids). So containers can open any device node they make, and Docker
-  drops `--memory` with a warning. On the default bridge, `-p` publishes
+  cgroup is a BPF program, the UP kernel has no bpf(2), and crun goes on
+  without it when no rule denies; runc adds rules of its own and fails) and no
+  empty `blockIO` (crun then wants the io controller; the UP kernel's
+  cgroup2 has only pids). So containers can open any device node they
+  make, and Docker drops `--memory` with a warning. The SMP kernel (2 or
+  more CPUs) has a bpf(2) for device filters and the cpuset, cpu and memory controllers
+  (config.md); Docker has not been run on it. On the default bridge, `-p` publishes
   a container port on the Debian guest, where the shell and the page's
   Preview can reach it on loopback. Explicit `--network host` uses the
   guest's network directly. The image uses the legacy `docker build`
