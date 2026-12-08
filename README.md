@@ -236,7 +236,9 @@ gone at exit; with it, each distro keeps its own in `/data/distros/<name>/`.
 `UNKERNEL_CACHE_DIR` moves the download cache.
 
 Exit codes: 0 power off, 1 halt or boot failure, 2 restart, 124 timeout, 253
-kernel panic, 254 wasm trap, 255 fatal error. The CLI is built on the
+kernel panic, 254 wasm trap, 255 fatal error; with `--run`, the command's
+status (128 + N when signal N ended it), or 125 when it could not be started.
+The CLI is built on the
 [JavaScript SDK](#-use-it-from-javascript): `--mount` uses its [host
 mounts](#mount-host-files) and `--forward` its
 [`vm.connect()`](#talk-over-vsock).
